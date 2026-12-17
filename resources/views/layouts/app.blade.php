@@ -16,6 +16,13 @@
                     <strong>{{ config('app.name', 'POS Software') }}</strong>
                     <nav>
                         @auth
+                            <a href="{{ route('dashboard') }}">Dashboard</a>
+                            @can('viewAny', App\Models\User::class)
+                                <a href="{{ route('users.index') }}">Users</a>
+                            @endcan
+                            @can('manage-roles')
+                                <a href="{{ route('roles.index') }}">Roles</a>
+                            @endcan
                             <span class="text-muted">{{ auth()->user()->name }}</span>
                             <form method="POST" action="{{ route('logout') }}" style="display:inline">
                                 @csrf
