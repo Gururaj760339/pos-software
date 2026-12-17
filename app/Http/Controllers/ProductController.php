@@ -15,6 +15,13 @@ use Illuminate\View\View;
 
 class ProductController extends Controller
 {
+    /**
+     * Hard ceiling on how many products a single batch barcode PDF request
+     * will render, so an unbounded catalog can never be forced into one
+     * request (Phase 2 Final Integrity Audit §5).
+     */
+    private const MAX_BATCH_BARCODE_LABELS = 100;
+
     public function __construct(
         private readonly ProductService $products,
         private readonly BarcodeGeneratorInterface $barcodeGenerator,
@@ -100,6 +107,16 @@ class ProductController extends Controller
     public function barcodeLabelsBatch(): Response
     {
         $this->authorize('viewAny', Product::class);
+
+        $activeCount = Product::where('is_active', true)->count();
+
+        if ($activeCount > self::MAX_BATCH_BARCODE_LABELS) {
+            abort(422, sprintf(
+                'Cannot generate a batch barcode PDF for %d active products: the limit is %d. Narrow the catalog or print in smaller batches.',
+                $activeCount,
+                self::MAX_BATCH_BARCODE_LABELS,
+            ));
+        }
 
         $products = Product::where('is_active', true)->orderBy('name')->get();
 
