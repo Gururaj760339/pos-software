@@ -39,7 +39,9 @@ A review of the original requirements and of the database/accounting logic surfa
 | Area | Decision | Rationale |
 |---|---|---|
 | **Opening Balance** | Every account's `opening_balance` generates its own `account_transactions` ledger row at creation time (type `in`, `reference_type = AccountOpeningBalance`). The cached `accounts.balance` is therefore always exactly the sum of its ledger, opening balance included — never a separately-tracked number. **Negative opening balances are not supported in MVP** — `opening_balance` is validated `>= 0` at the application level (no business requirement in the original scope describes what a negative starting balance would mean). | Without this, reconciliation (ledger sum vs. cached balance) would never match for any account with a non-zero opening balance. A negative opening balance would also be ambiguous (is it a debt the business starts with, or a data-entry error?) with no requirement to resolve that ambiguity, so MVP simply disallows it. See §3.1, §6.1. |
-| **Account Transfer Linking & Idempotency** | Each `account_transfers` row stores two explicit foreign keys — `source_transaction_id` and `destination_transaction_id` — pointing at the exact two `account_transactions` rows it produced, so the source/destination side of a transfer is always identified by an explicit column, never inferred by comparing amounts or re-deriving from `reference_id` alone. Every transfer request carries a client-generated `idempotency_key` (e.g. a UUID the form generates once per submission); `account_transfers.idempotency_key` is unique, so a duplicate submission (double-click, network retry) is rejected at the database level before a second pair of ledger rows can ever be created. | Section 2 of the review flagged that `reference_type = AccountTransfer` / `reference_id = transfer.id` alone does not reliably say *which* of the two linked rows is the source and which is the destination, and that nothing previously prevented the same transfer being processed twice. See §3.2.8, §6.3. |
+| **Account Transfer Linking & Immutability** | `account_transfers` is written **exactly once, fully populated, and never updated afterward** — it is genuinely append-only/immutable, with no back-fill step. The source/destination side of a transfer is identified by a `transfer_leg` column (`source`/`destination`) set directly on each of the two `account_transactions` rows **at the moment they are created** (not derived or back-filled onto the parent), alongside the existing `reference_type = AccountTransfer` / `reference_id = transfer.id`. | An earlier draft inserted `account_transfers` first and then updated it with the two transaction IDs it had just produced — directly contradicting the append-only rule for that table. Putting the leg discriminator on the child rows at their own creation time removes the contradiction entirely: the parent row never changes after its single insert. See §3.2.7, §3.2.8, §6.3. |
+| **Account Transfer Idempotency** | A transfer request carries a client-generated `idempotency_key` plus a server-computed `request_fingerprint` (a hash of the canonical request payload — the account pair, amount, and description). **Same key + matching fingerprint**: the original transfer's result is returned, no new rows are written (safe replay). **Same key + different fingerprint**: rejected with a conflict error — reusing a key for a different payload is a client bug, never silently processed. **Concurrent duplicate requests**: the unique constraint on `idempotency_key` guarantees only one `account_transfers` row (and therefore only one pair of `account_transactions` rows) can ever exist for a given key; the losing concurrent request catches the resulting unique-constraint violation and returns the same replay result instead of an error. | Resolves the ambiguity in how repeated or concurrent submissions of the same transfer should behave, and closes the gap where two requests racing past a simple "does this key exist yet" check could still both succeed. See §6.3. |
+| **Account Balance Floor (Negative-Balance Policy)** | `settings.allow_negative_account_balance` (default `false`) is a **single, global policy** governing every operation that debits money out of an account — not only Sale Void refunds, but also an ordinary **Purchase** payment. Before any such debit, the target account is locked and its balance is rechecked; if the debit would take it below zero and the setting is `false`, the whole operation (including any stock changes already staged in the same transaction) is rolled back and rejected. If the setting is `true`, the debit proceeds and the account is simply allowed to show a negative balance, which Dashboard/Cash Flow reporting surfaces as-is (no special negative-balance UI is otherwise built for MVP). Account Transfers are a narrower case: a transfer **always** requires the source account to have sufficient balance, regardless of this setting, since a transfer that overdraws its own source account would not be meaningfully different from inventing money. | Section 1 of the review flagged that `PurchaseService::completePurchase()` had no balance guard at all, while the earlier Sale Void correction introduced the setting but scoped it (in wording only) to void refunds. One global setting governing every debit path is simpler and more consistent than one flag per workflow (KISS), while the transfer exception is kept because it protects a different invariant (money conservation between two specific accounts) that a negative-balance allowance would not actually serve. See §3.2.3, §6.3, §6.5, §6.7. |
 | **Opening Stock** | Giving a product an initial stock quantity at creation time generates its own `stock_movements` row (type `opening_stock`, `reference_type = ProductOpeningStock`). `products.current_stock` is set from that row, not written directly. | Same reasoning as Opening Balance — `stock_movements` must remain the single source of truth with no exceptions. See §3.1, §6.2. |
 | **Payments / Partial Payments / Dues** | **MVP is full-payment-only.** A sale or purchase can only be completed when `paid_amount == total_amount`. No partial payments, no customer/supplier running dues, and **no separate `payments` table** are introduced in the MVP, because the original requirements never describe credit sales or dues. The single, full payment of each sale/purchase is already fully recorded by its one `account_transactions` row. | Avoids unnecessary complexity (KISS) for a feature that was never requested. A clean, additive extension path for partial payments/dues is documented in §2.3 if the business later needs it — it would not require changing any existing table. |
 | **Sales Returns / Purchase Returns** | **Out of MVP scope.** Not present in the original requirements. Not implemented. A recommended (not built) extension approach is documented in §2.6a for the record. | Prevents scope creep; the original requirement list never mentions returns. |
@@ -52,7 +54,9 @@ A review of the original requirements and of the database/accounting logic surfa
 | **Sale / Purchase Void — Refund Balance** | **Sale Void**: reversing a sale removes money that was credited to an account — but if that money has since been spent (via a later purchase or transfer), removing it again could drive the account negative. MVP guards this: the void defaults to reversing from the *original* sale account, but if that account's locked balance is insufficient, the Admin/Manager voiding the sale must explicitly pick a different active account with sufficient balance (`refund_account_id` on the void request) to absorb the reversal; if no account has sufficient balance and `settings.allow_negative_account_balance` is `false` (the default), the void is blocked with a clear error. **Purchase Void**: reversing a purchase *restores* money to an account (`type = in`), which can never drive a balance negative, so this guard does not apply to Purchase Void — only its existing stock-sufficiency guard (§0.1 Void row below) does. | Section 4 of the review flagged that the original design let a Sale Void silently drive an account negative with no defined behavior. Money is never force-created to avoid this (that would invent cash that doesn't exist); instead the responsible human picks a real funding source, or the void is refused. See §6.7, §3.2.3 (new `allow_negative_account_balance` setting), §3.2.10 (new `refund_account_id` column). |
 | **Polymorphic Ledger Reference Integrity** | Every `reference_type`/`reference_id` pair written to `stock_movements` or `account_transactions` is validated at the application level, inside the same transaction, to point at a row that was just created or already exists (never a guessed or client-supplied ID) — polymorphic references are never backed by a real DB foreign-key constraint (MySQL can't enforce one across varying target tables), so this check exists purely in the Service layer. The reconciliation commands (§6.8) are extended to also scan for orphaned references (a `reference_id` whose target row no longer resolves) and for duplicate reversal reference sets (the specific failure Void Idempotency above prevents, caught here as a second line of defense). | Section 5 of the review flagged that polymorphic references had no documented integrity check and no test coverage for an orphaned or duplicated reference. See §6.9, §9. |
 | **Product Unit Changes** | Once a product has at least one `stock_movements` row (including its own opening stock) or appears in any `sale_items`/`purchase_items` row, its `unit` field becomes **immutable** — the edit form disables it and `UpdateProductRequest` rejects any attempt to change it. A product created with no transaction history yet may still have its unit corrected freely. | Section 6 of the review flagged that changing a unit (e.g. "pcs" → "kg") after history exists would make every historical quantity on that product silently misleading, with no record of what the number actually meant at the time. A real unit-conversion feature (e.g. relabeling 12 "pcs" as 1 "dozen" with a defined conversion factor) is a separate, deliberately out-of-MVP feature — see §2.1. |
-| **Cash Flow Classification** | The Cash Flow report and Dashboard income/expense totals are computed **only** from `account_transactions` rows where `reference_type IN ('Sale', 'SaleVoidReversal', 'Purchase', 'PurchaseVoidReversal')` — a sale (minus any later void of it) counts as income, a purchase (minus any later void of it) counts as expense. Rows with `reference_type IN ('AccountOpeningBalance', 'AccountTransfer')` are always shown in their own separate sections ("Starting Balances," "Internal Transfers") and are **never** added into the income/expense totals, because an opening balance is not earned revenue and an internal transfer between the business's own accounts is not income or expense — it only moves money sideways. | Section 7 of the review flagged that without this rule, a Cash Flow report would overstate business activity by counting money the business simply moved between its own accounts as if it had been earned or spent. See §2.3, §2.8, §6. |
+| **Cash Flow Classification** | The Cash Flow report and Dashboard income/expense totals are computed **only** from `account_transactions` rows where `reference_type IN ('Sale', 'SaleVoidReversal', 'Purchase', 'PurchaseVoidReversal')` — a sale (minus any later void of it) counts as income, a purchase (minus any later void of it) counts as expense. Rows with `reference_type IN ('AccountOpeningBalance', 'AccountTransfer')` are always shown in their own separate sections ("Starting Balances," "Internal Transfers") and are **never** added into the income/expense totals. The exact formulas (Gross Sales, Net Sales Income, Gross Purchases, Net Purchase Expense, Net Operating Cash Flow) are defined once in §6.10 and consumed identically by Dashboard, the Cash Flow report, and reconciliation-adjacent reporting — never recomputed differently in two places. | Section 7 (and 4) of the review flagged that without one precise, shared definition, a Cash Flow report could overstate business activity by counting money the business simply moved between its own accounts as if it had been earned or spent, and Dashboard/Cash-Flow could silently drift apart if each computed its own version. See §2.3, §2.8, §6.10. |
+| **Historical Transaction Immutability — exact scope** | On `sales`/`purchases`, only `status`, `voided_at`, `voided_by`, `void_reason`, and (sales only) `refund_account_id` may ever change after creation, and only via the single atomic Void transition in §6.7. Every other column on `sales`/`purchases` — including every financial figure (`subtotal`, `tax_amount`, `total_amount`, `paid_amount`, etc.) — is write-once. `sale_items`/`purchase_items` are **fully** immutable: no column on either ever changes after creation, not even during a void (a void's effect on stock/money is recorded as new `stock_movements`/`account_transactions` rows, never as a change to the original line items). `stock_movements`, `account_transactions`, and `account_transfers` are, as already established, fully immutable in every column, forever. The complete matrix is in §6.0a. | Section 3 of the review asked this to be stated unambiguously rather than left implicit in scattered "never edited" phrasing. See §6.0a. |
+| **Polymorphic Reference Mapping** | A single, explicit registry (§6.9) lists every `reference_type` value this schema ever writes and the exact table/model it targets — there is no implicit or inferred mapping anywhere else in the system. Any `reference_type` encountered (at write time or during reconciliation) that is **not** in this registry is treated as an integrity error and reported, never silently ignored or skipped. | Section 5 of the review flagged that the mapping existed only informally, scattered across table notes, with no single place that could be checked exhaustively or validated against at reconciliation time. See §6.9. |
 
 Everything in §2–§15 below is written consistently with this table. Where a section references "returns" or "partial payments," it is only to point back here.
 
@@ -104,8 +108,8 @@ Everything in §2–§15 below is written consistently with this table. Where a 
 
 ### 2.3 Accounting Management
 - **Accounts**: Cash / Bank / Mobile Banking types, each with a running balance that is **always** the sum of its own ledger (`account_transactions`), opening balance included (§0.1). Opening balance must be **non-negative** — negative starting balances are not supported in MVP (§0.1, §6.1).
-- **Account Transfers**: move money between two of the business's own accounts (e.g., cash deposited to bank) without creating or destroying money — implemented as two linked ledger rows under one `account_transfers` record, explicitly cross-referenced by `source_transaction_id`/`destination_transaction_id`, with a unique `idempotency_key` preventing a duplicate/retried submission from processing twice (§0.1, §6.3).
-- **Cash Flow**: unified ledger view of all `account_transactions` (in/out), filterable by date range and account. **Income/expense totals are computed only from `Sale`/`SaleVoidReversal` and `Purchase`/`PurchaseVoidReversal` references; `AccountOpeningBalance` and `AccountTransfer` rows are shown in their own separate sections and never counted as income or expense** (§0.1) — moving the business's own money between its own accounts is not revenue or spending.
+- **Account Transfers**: move money between two of the business's own accounts (e.g., cash deposited to bank) without creating or destroying money — implemented as two linked `account_transactions` rows (each tagged `transfer_leg = source`/`destination` at its own creation) under one immutable, write-once `account_transfers` record, with a fingerprint-checked `idempotency_key` preventing a duplicate or conflicting submission from processing twice (§0.1, §6.3).
+- **Cash Flow**: unified ledger view of all `account_transactions` (in/out), filterable by date range and account. Gross Sales, Sales Void Reversals, Net Sales Income, Gross Purchases, Purchase Void Reversals, Net Purchase Expense, and Net Operating Cash Flow are computed by the single shared `CashFlowCalculator` defined in §6.10; `AccountOpeningBalance` and `AccountTransfer` rows are shown in their own separate sections and never folded into those figures (§0.1) — moving the business's own money between its own accounts is not revenue or spending.
 - **Full-payment-only in MVP** (§0.1): `sales.paid_amount` and `purchases.paid_amount` must equal their respective `total_amount` for a transaction to be marked `completed`. No partial payments, no customer/supplier dues, no `payments` table.
   - **Documented (not built) future extension**, should dues ever be required: add a `payments` table (polymorphic `payable_type`/`payable_id` referencing `Sale` or `Purchase`, `method`, `direction`, `account_id`, `amount`, `paid_at`, `user_id`, `reference`), plus running `customer_due`/`supplier_due` balance columns maintained the same transactional way as every other balance in this system. This would be purely additive — no existing table would need to change.
 
@@ -124,6 +128,7 @@ Everything in §2–§15 below is written consistently with this table. Where a 
 ### 2.6 Purchase Management
 - Select supplier, add multiple products with quantity + purchase price, compute totals.
 - **Full-payment-only** (§0.1): select payment account, `paid_amount` must equal `total_amount` to complete.
+- **Account balance floor** (§0.1, §6.5): before debiting the selected account, its balance is locked and rechecked; if the payment would drive it negative and `settings.allow_negative_account_balance` is `false` (the default), the whole purchase — including any stock already staged in the same transaction — is rejected, not partially applied.
 - On completion: create `purchases` + `purchase_items`, increment stock (`stock_movements`), debit selected account (`account_transactions`).
 - **Void**: an Admin/Manager can void a completed purchase, subject to a stock-sufficiency guard (§6.7) — if the received stock has already been partially consumed by later sales/adjustments such that reversing it would drive `current_stock` negative, the void is blocked (unless `settings.allow_negative_stock` is enabled) and the user is told to resolve stock first via a Stock Adjustment. A Purchase Void always *credits* money back to the original account, which can never drive a balance negative, so (unlike Sale Void) no alternate-account selection is ever needed. Like Sale Void, it is idempotent — a duplicate/racing void request is safely rejected.
 - Purchase history with invoices (including voided purchases, clearly marked).
@@ -137,7 +142,7 @@ Not part of this build (§0.1). For the record, if ever added later, the recomme
 
 ### 2.8 Dashboard
 - Today's sales/purchases totals, product/supplier/stock counts, low/out-of-stock counts, account balances, cash flow summary, recent sales/purchases, simple sales/purchase trend chart (last 7/30 days).
-- The cash flow summary follows the same classification rule as §2.3: income/expense figures are derived only from `Sale`/`SaleVoidReversal` and `Purchase`/`PurchaseVoidReversal` ledger rows; opening balances and internal account transfers are shown separately and never folded into those totals (§0.1).
+- The cash flow summary calls the exact same `CashFlowCalculator` as the Cash Flow report (§2.3, §6.10) — never a second, independently-written aggregate query — so Dashboard and Cash Flow can never silently disagree; opening balances and internal account transfers are shown separately and never folded into those totals (§0.1).
 - Built from read-optimized query/service classes, cached briefly (e.g., 60s) to avoid recomputation on every page load.
 
 ### 2.9 Cross-cutting (implied by requirements, not optional)
@@ -192,7 +197,7 @@ Roles/permissions assigned via `spatie/laravel-permission`'s own tables (`roles`
 | currency_symbol | varchar(10) default `$` | |
 | default_tax_rate | decimal(5,2) default 0 | percentage |
 | allow_negative_stock | boolean default false | §0.1 negative-stock toggle |
-| allow_negative_account_balance | boolean default false | §0.1 Sale Void refund-balance toggle — when `false` (default), a Sale Void that would drive an account negative is blocked unless an alternate account is chosen (§6.7) |
+| allow_negative_account_balance | boolean default false | §0.1 global negative-balance policy — when `false` (default), **any** operation that would debit an account below zero (a Purchase payment, §6.5; a Sale Void refund, §6.7) is blocked/rerouted rather than allowed; does not apply to Account Transfers, which always require sufficient source balance regardless of this setting (§6.3) |
 | invoice_prefix | varchar(20) default `INV-` | |
 | purchase_invoice_prefix | varchar(20) default `PUR-` | |
 | timestamps | | |
@@ -259,8 +264,9 @@ Indexes: `(product_id, created_at)`, `(reference_type, reference_id)`.
 | amount | decimal(12,2) | always positive; sign implied by `type` |
 | balance_after | decimal(12,2) | snapshot for audit/debugging, not authoritative — the ledger sum is authoritative |
 | description | varchar(255) nullable | |
-| reference_type | varchar(100) nullable | polymorphic: `AccountOpeningBalance`, `Sale`, `Purchase`, `AccountTransfer`, `SaleVoidReversal`, `PurchaseVoidReversal` |
+| reference_type | varchar(100) nullable | polymorphic: `AccountOpeningBalance`, `Sale`, `Purchase`, `AccountTransfer`, `SaleVoidReversal`, `PurchaseVoidReversal` — see the authoritative registry in §6.9 |
 | reference_id | bigint nullable | |
+| transfer_leg | enum(`source`,`destination`) nullable | **only populated when `reference_type = AccountTransfer`**, set at the moment this row is created (never back-filled onto the parent `account_transfers` row, §0.1/§6.3) — identifies which side of the transfer this specific row is |
 | user_id | bigint FK → users, restrictOnDelete | |
 | transaction_date | date | indexable for date filtering |
 | created_at | timestamp | append-only, never edited |
@@ -269,7 +275,7 @@ Indexes: `(account_id, transaction_date)`, `(reference_type, reference_id)`.
 
 **Reconciliation formula:** `accounts.balance == SUM(CASE WHEN type='in' THEN amount ELSE -amount END) WHERE account_id = X` (§3.1, §6.8).
 
-#### 3.2.8 `account_transfers`
+#### 3.2.8 `account_transfers` (genuinely append-only — written once, in full, never updated)
 | Column | Type | Notes |
 |---|---|---|
 | id | bigint PK | |
@@ -277,14 +283,13 @@ Indexes: `(account_id, transaction_date)`, `(reference_type, reference_id)`.
 | to_account_id | bigint FK → accounts, restrictOnDelete | index |
 | amount | decimal(12,2) | |
 | description | varchar(255) nullable | |
-| source_transaction_id | bigint FK → account_transactions, nullable, restrictOnDelete | set once, immediately after the linked `account_transactions` row is created (§6.3) — explicitly identifies the `out` side, never inferred |
-| destination_transaction_id | bigint FK → account_transactions, nullable, restrictOnDelete | set once, immediately after the linked `account_transactions` row is created (§6.3) — explicitly identifies the `in` side, never inferred |
-| idempotency_key | varchar(100) nullable unique | client-generated (e.g. UUID) per transfer form submission; the unique constraint rejects a duplicate/retried submission at the database level (§0.1) |
+| idempotency_key | varchar(100) unique | client-generated (e.g. UUID) per transfer form submission; the unique constraint is what makes a concurrent duplicate submission resolve to exactly one row (§0.1, §6.3) |
+| request_fingerprint | varchar(64) | sha256 hex digest of the canonical request payload (`from_account_id`, `to_account_id`, `amount`, `description`); used to distinguish a safe replay (same key, same fingerprint) from a key-reuse conflict (same key, different fingerprint) — §0.1, §6.3 |
 | user_id | bigint FK → users, restrictOnDelete | |
 | transfer_date | date | |
-| created_at | timestamp | the header row itself is written once and its two `*_transaction_id` columns are filled in immediately within the same transaction (§6.3) — after that point, like every other ledger-adjacent row in this schema, it is never changed again |
+| created_at | timestamp | the **only** write this row ever receives; every column above is set in that one insert and nothing on this table is ever updated afterward (§0.1, §3.1) |
 
-Each transfer produces exactly two `account_transactions` rows (`out` on `from_account_id`, `in` on `to_account_id`), both referencing this row via `reference_type = AccountTransfer`, and — per §0.1 — each is additionally pinned back by `source_transaction_id`/`destination_transaction_id`, so the source/destination side is always an explicit column lookup, never a derived comparison. Money is conserved: the two linked rows always net to zero (§6.3).
+Each transfer produces exactly two `account_transactions` rows (`out` on `from_account_id`, `in` on `to_account_id`), both referencing this row via `reference_type = AccountTransfer`, `reference_id = this row's id`, and each carrying its own `transfer_leg` (`source`/`destination`) set at the moment that child row is created (§0.1, §3.2.7) — so which leg is which is always known from the child row itself, with no need to ever write back to this parent row. Money is conserved: the two linked rows always net to zero (§6.3).
 
 #### 3.2.9 `suppliers`
 | Column | Type | Notes |
@@ -389,7 +394,7 @@ Standard package table — logs auth events, permission changes, voids, account 
 - `users` 1—N `sales`, `purchases`, `stock_adjustments`, `account_transactions`, `account_transfers` (as actor)
 - `sales`/`purchases` → `account_transactions` and `stock_movements` via polymorphic `reference_type`/`reference_id`
 - `stock_adjustments` → `stock_movements` via `reference_type = StockAdjustment` (one adjustment produces exactly one stock movement)
-- `account_transfers` → two `account_transactions` rows via `reference_type = AccountTransfer`, additionally pinned by the explicit `source_transaction_id`/`destination_transaction_id` columns (§0.1, §3.2.8)
+- `account_transfers` → two `account_transactions` rows via `reference_type = AccountTransfer`, each carrying its own `transfer_leg` (`source`/`destination`) set at its own creation time — never a back-reference from the parent (§0.1, §3.2.7, §3.2.8)
 - `sales` → `accounts` via an optional second FK, `refund_account_id`, used only when a Sale Void had to draw its reversal from a different account than the original `account_id` (§0.1, §6.7)
 
 ### 3.4 ERD (Mermaid)
@@ -416,8 +421,6 @@ erDiagram
     ACCOUNTS ||--o{ ACCOUNT_TRANSFERS : "source account"
     ACCOUNTS ||--o{ ACCOUNT_TRANSFERS : "destination account"
     ACCOUNTS ||--o{ SALES : "alternate refund account (void)"
-    ACCOUNT_TRANSACTIONS ||--o| ACCOUNT_TRANSFERS : "source transaction"
-    ACCOUNT_TRANSACTIONS ||--o| ACCOUNT_TRANSFERS : "destination transaction"
 
     SUPPLIERS ||--o{ PURCHASES : "sold to shop"
 
@@ -498,6 +501,7 @@ erDiagram
         string description
         string reference_type
         bigint reference_id
+        string transfer_leg
         bigint user_id FK
         date transaction_date
     }
@@ -507,9 +511,8 @@ erDiagram
         bigint to_account_id FK
         decimal amount
         string description
-        bigint source_transaction_id FK
-        bigint destination_transaction_id FK
         string idempotency_key
+        string request_fingerprint
         bigint user_id FK
         date transfer_date
     }
@@ -594,7 +597,7 @@ erDiagram
 | Pattern | Where used | Why |
 |---|---|---|
 | **Repository Pattern** | `ProductRepository`, `AccountRepository`, `StockMovementRepository`, `AccountTransactionRepository` | Isolates Eloquent query details from Services; makes Services unit-testable with fakes |
-| **Service Layer** | `SaleService`, `PurchaseService`, `StockAdjustmentService`, `AccountService`, `AccountTransferService`, `DashboardService` | Encapsulates each multi-step business transaction (the core of §6 workflows); this is the most load-bearing pattern in the whole app |
+| **Service Layer** | `SaleService`, `PurchaseService`, `StockAdjustmentService`, `AccountService`, `AccountTransferService`, `DashboardService`, `CashFlowCalculator` | Encapsulates each multi-step business transaction (the core of §6 workflows); `CashFlowCalculator` specifically exists so Dashboard and the Cash Flow report never implement the same income/expense math twice (§6.10) — this is the most load-bearing pattern in the whole app |
 | **Strategy Pattern** | `TaxCalculator` / `DiscountStrategy` interfaces with concrete implementations (flat %, fixed amount, none) | Lets checkout swap tax/discount rules without branching logic in `SaleService` |
 | **Factory Pattern** | `InvoiceNumberGeneratorFactory` (sale vs. purchase numbering, prefixes read from `settings`), `BarcodeGeneratorFactory` (symbology choice) | Centralizes object creation logic that may vary by config |
 | **Observer Pattern** | Laravel Model Events/Observers: `ProductObserver` (clears dashboard cache on stock change), `SaleObserver` (triggers low-stock notification check after sale) | Decouples side effects from the core service logic |
@@ -621,6 +624,24 @@ These hold for every workflow below without exception:
 6. **Completed historical transactions (`sales`, `purchases`) are never silently edited or deleted.** The only way to reverse one is the Void workflow (§6.7), which adds compensating rows and never touches the originals.
 7. **Reconciliation commands (§6.8) must be able to detect, not silently hide, any discrepancy** between a cached column and its ledger.
 
+### 6.0a Historical Transaction Immutability — Exact Matrix
+
+Rule 6 above ("never silently edited or deleted") is made precise here, table by table, so there is one place that says exactly which columns may ever change after a row's initial insert, and which workflow is allowed to change them:
+
+| Table | Columns that are immutable forever (set once at insert, never changed) | Columns a later workflow may set — exactly once each, only via the named workflow |
+|---|---|---|
+| `sales` | `invoice_number`, `user_id`, `account_id`, `subtotal`, `discount_amount`, `tax_amount`, `total_amount`, `paid_amount`, `sale_date` | `status`, `voided_at`, `voided_by`, `void_reason`, `refund_account_id` — all five set together, exactly once, by the atomic Void transition (§6.7 step 8) |
+| `sale_items` | **every column** | none — a void never touches a line item; its effect is recorded as new `stock_movements`/`account_transactions` rows instead |
+| `purchases` | `invoice_number`, `supplier_id`, `user_id`, `account_id`, `subtotal`, `total_amount`, `paid_amount`, `purchase_date` | `status`, `voided_at`, `voided_by`, `void_reason` — set together, exactly once, by the atomic Void transition (§6.7 step 8) |
+| `purchase_items` | **every column** | none |
+| `stock_movements` | **every column** | none — append-only, including void-reversal rows, which are always new rows, never edits to the rows they reverse |
+| `account_transactions` | **every column** | none — append-only, same reasoning |
+| `account_transfers` | **every column** | none — written once, in full, at creation (§0.1, §3.2.8, §6.3); this table has no "later" column at all |
+| `products` | `sku`, `barcode` (once assigned) | `current_stock` (transactionally, with every `stock_movements` row, §3.1); `unit` (only until the product's first transaction, §0.1); other catalog fields (`name`, prices, `is_active`, etc.) remain editable as ordinary product-management edits — this row is not a ledger row |
+| `accounts` | `opening_balance` | `balance` (transactionally, with every `account_transactions` row, §3.1); other fields (`name`, `is_active`, etc.) remain editable as ordinary account-management edits |
+
+Everything not listed as a named exception follows the general rule: **written once at creation, never updated again.**
+
 ### 6.1 Opening Balance (`AccountService::createAccount()`)
 1. Validate account data (name, type, **opening balance ≥ 0 — negative opening balances are rejected by validation; MVP does not support an account starting in debt, §0.1**).
 2. Begin DB transaction.
@@ -638,16 +659,23 @@ These hold for every workflow below without exception:
 6. Commit.
 
 ### 6.3 Account Transfer (`AccountTransferService::transfer()`)
-1. Validate: `from_account_id != to_account_id`, `amount > 0`, both accounts active, and the request carries a client-generated `idempotency_key`.
-2. **Idempotency check** (before opening the main transaction, and again enforced by the DB's unique constraint as the final guard): if an `account_transfers` row already exists with this `idempotency_key`, return its existing result instead of processing anything twice — this is what makes a double-click or network-retried submission safe.
-3. Begin DB transaction.
-4. Lock both `accounts` rows for update, **in ascending `id` order** regardless of which is "from" and which is "to" (§6.4) — prevents deadlock against a simultaneous reverse-direction transfer.
-5. Re-check the source account's balance ≥ amount after locking (abort with a domain exception if insufficient — no overdraft).
-6. Insert `account_transfers` row (with `idempotency_key`; the column's unique constraint rejects a race where two requests both passed step 2 at the same instant).
-7. Insert `account_transactions` row #1 ("source leg"): `account_id = from_account_id`, `type = out`, `reference_type = AccountTransfer`, `reference_id = transfer.id`. Decrement `accounts.balance` on the source.
-8. Insert `account_transactions` row #2 ("destination leg"): `account_id = to_account_id`, `type = in`, same `reference_type`/`reference_id`. Increment `accounts.balance` on the destination.
-9. **Link both legs back explicitly**: `UPDATE account_transfers SET source_transaction_id = <row #1 id>, destination_transaction_id = <row #2 id> WHERE id = transfer.id` — this is the one allowed "fill-in" update on this row, done immediately within the same transaction, never touched again afterward (§0.1, §3.2.8). From this point on, which row is the source and which is the destination is always read from these two explicit columns, never inferred.
+
+This workflow is redesigned so that `account_transfers` is written exactly once and never updated afterward — see §0.1 "Account Transfer Linking & Immutability" for why an earlier draft's back-fill step was rejected.
+
+1. Validate: `from_account_id != to_account_id`, `amount > 0`, both accounts active, request carries a client-generated `idempotency_key`.
+2. Compute `request_fingerprint = sha256(canonical_json({from_account_id, to_account_id, amount, description}))` — a deterministic hash of exactly the fields that define "the same transfer request" (user/date are deliberately excluded, since the same payload resubmitted by the same user a moment later via a retry is still "the same request").
+3. **Idempotency lookup** (a plain read, before any locking): `SELECT * FROM account_transfers WHERE idempotency_key = ?`.
+   - **Not found** → proceed to step 4.
+   - **Found, `request_fingerprint` matches** → this is a safe replay (double-click, retried network request with the identical payload); return the existing transfer's result immediately. No new row is written anywhere.
+   - **Found, `request_fingerprint` differs** → reject immediately with a Conflict domain exception ("this idempotency key was already used for a different transfer request"). Never silently process a mismatched reuse.
+4. Begin `DB::transaction($callback, attempts: 3)`.
+5. Lock both `accounts` rows for update, **in ascending `id` order** regardless of which is "from" and which is "to" (§6.4) — prevents deadlock against a simultaneous reverse-direction transfer.
+6. Re-check the source account's balance ≥ amount after locking (abort with a domain exception if insufficient — a transfer never overdraws its source, regardless of `settings.allow_negative_account_balance`, §0.1).
+7. Insert the `account_transfers` row — **fully populated in this single insert** (`from_account_id`, `to_account_id`, `amount`, `description`, `idempotency_key`, `request_fingerprint`, `user_id`, `transfer_date`). This is the only write this row ever receives.
+8. Insert `account_transactions` row #1: `account_id = from_account_id`, `type = out`, `reference_type = AccountTransfer`, `reference_id = transfer.id`, **`transfer_leg = source`** (set directly here, not back-filled). Decrement `accounts.balance` on the source.
+9. Insert `account_transactions` row #2: `account_id = to_account_id`, `type = in`, same `reference_type`/`reference_id`, **`transfer_leg = destination`**. Increment `accounts.balance` on the destination.
 10. Commit. The two rows always net to zero system-wide — no money created or destroyed.
+11. **Concurrency edge case**: if two requests carrying the same `idempotency_key` both pass step 3 at the same instant (because neither had committed yet when the other read), the second one's step 7 insert fails on the table's unique `idempotency_key` constraint. That request catches the duplicate-key database exception, re-runs the step-3 lookup (which now finds the winning row), and returns the same replay-or-conflict result a normal repeat call would get — so exactly one `account_transfers` row, and exactly one pair of `account_transactions` rows, is ever created for a given key, even under a genuine race.
 
 ### 6.4 POS Sale (`SaleService::completeSale()`)
 1. Validate cart: products exist, are active, quantities > 0.
@@ -667,8 +695,9 @@ These hold for every workflow below without exception:
 2. Begin `DB::transaction($callback, attempts: 3)`.
 3. Create `purchases` + `purchase_items` (`paid_amount` validated equal to `total_amount` — §0.1).
 4. Lock each product row in order; for each line: insert `stock_movements` (`type = purchase`, positive `quantity_change`, `reference_type = Purchase`), increment `products.current_stock`.
-5. Lock selected `accounts` row; decrement `accounts.balance`; insert `account_transactions` (`type = out`, `reference_type = Purchase`).
-6. Commit. Outside the transaction: generate purchase invoice document, fire `PurchaseCompleted` event.
+5. **Lock the selected `accounts` row and recheck its balance before debiting it** (§0.1 Account Balance Floor): compute `would_be_balance = accounts.balance - total_amount`. If `would_be_balance < 0` and `settings.allow_negative_account_balance` is `false` (the default), **abort the entire transaction** — including the stock changes already staged in step 4, since this is still the same single `DB::transaction()` — with a domain exception ("insufficient account balance for this purchase"). If `allow_negative_account_balance` is `true`, proceed anyway; the account is allowed to go negative, and this is reflected as-is wherever the balance is shown (no separate negative-balance UI is built for MVP).
+6. Insert `account_transactions` (`type = out`, `reference_type = Purchase`); decrement `accounts.balance`.
+7. Commit. Outside the transaction: generate purchase invoice document, fire `PurchaseCompleted` event.
 
 ### 6.6 Stock Adjustment (`StockAdjustmentService::adjust()`)
 1. Validate product, quantity, and that `reason` is non-empty.
@@ -709,14 +738,65 @@ Two scheduled Artisan commands recompute each cached column from its ledger and 
 Either command logs any mismatch (via `spatie/laravel-activitylog`) and alerts an Admin; it does **not** silently auto-correct the cached value without that log entry, so a bug is always surfaced rather than hidden. (Given rule 2/3 in §6.0, a mismatch should never occur in correctly-written code — these commands exist specifically to catch the case where it does.) Both commands are extended per §6.9 to also run the polymorphic-reference integrity scan in the same pass.
 
 ### 6.9 Polymorphic Reference Integrity
-Because `reference_type`/`reference_id` on `stock_movements` and `account_transactions` are polymorphic, MySQL cannot enforce them with a real foreign key — the integrity check that exists instead is split across two layers:
 
-1. **At write time (application-level, inside the same transaction as every workflow in §6.1–§6.7):** before any `stock_movements`/`account_transactions` row is inserted with a given `reference_type`/`reference_id`, the Service writing it must already hold (or have just created, in the same transaction) the exact row that pair identifies — a reference is never written from a client-supplied ID that hasn't been loaded and locked server-side. This makes an orphaned reference a programming bug, not a possible user input.
+#### 6.9.1 The Reference Type Registry (authoritative, centralized)
+Every `reference_type` string this schema ever writes, and exactly what table/model it targets, is listed once here — nowhere else in the system invents or infers a mapping:
+
+| `reference_type` | Written on | Target table/model | Meaning |
+|---|---|---|---|
+| `ProductOpeningStock` | `stock_movements` | `products` | The opening-stock movement created at product creation (§6.2) |
+| `Sale` | `stock_movements`, `account_transactions` | `sales` | A completed sale's stock decrement / account credit (§6.4) |
+| `Purchase` | `stock_movements`, `account_transactions` | `purchases` | A completed purchase's stock increment / account debit (§6.5) |
+| `StockAdjustment` | `stock_movements` | `stock_adjustments` | The ledger row paired with a stock adjustment (§6.6) |
+| `SaleVoidReversal` | `stock_movements`, `account_transactions` | `sales` | The reversal rows created when a sale is voided (§6.7) — points back at the *sale*, not at a separate reversal record |
+| `PurchaseVoidReversal` | `stock_movements`, `account_transactions` | `purchases` | The reversal rows created when a purchase is voided (§6.7) — points back at the *purchase* |
+| `AccountOpeningBalance` | `account_transactions` | `accounts` | The opening-balance ledger row created at account creation (§6.1) |
+| `AccountTransfer` | `account_transactions` | `account_transfers` | Either leg of a transfer, distinguished by `transfer_leg` (§6.3) |
+
+This registry is implemented as one small, centralized lookup (e.g. a `ReferenceTypeRegistry` constant map, not a new design pattern — just a single array both the write-time check and the reconciliation scan share, per DRY). `reference_type` is nullable only because a handful of ledger rows (none currently defined) could in principle have no reference; every non-null value must be one of the eight rows above.
+
+#### 6.9.2 Integrity checks, split across two layers
+Because `reference_type`/`reference_id` on `stock_movements` and `account_transactions` are polymorphic, MySQL cannot enforce them with a real foreign key — the integrity check that exists instead is:
+
+1. **At write time (application-level, inside the same transaction as every workflow in §6.1–§6.7):** before any row is inserted with a given `reference_type`, the Service writing it must use a value from the registry above (never a free-form string), and must already hold (or have just created, in the same transaction) the exact row that `reference_id` identifies — a reference is never written from a client-supplied ID that hasn't been loaded and locked server-side. This makes both an unknown `reference_type` and an orphaned `reference_id` programming bugs, not possible user input.
 2. **At reconciliation time (`accounts:reconcile` / `stock:reconcile`, §6.8), as a second line of defense**, each command additionally:
-   - Scans for **orphaned references** — any `reference_id` whose target row (by `reference_type`) no longer resolves (e.g. a `Sale` row referenced by a `stock_movements` entry that somehow no longer exists — which, given §3.1's hard-delete ban, should be structurally impossible, but the scan exists to catch the impossible-in-theory case).
+   - Scans for **unknown reference types** — any row whose `reference_type` is not one of the eight registry entries above. This is reported as an integrity error, never silently ignored or skipped (§0.1).
+   - Scans for **orphaned references** — any `reference_id` whose target row (per the registry's table/model column) no longer resolves (e.g. a `Sale` row referenced by a `stock_movements` entry that somehow no longer exists — which, given §3.1's hard-delete ban, should be structurally impossible, but the scan exists to catch the impossible-in-theory case).
    - Scans for **duplicate reversal reference sets** — more than one `SaleVoidReversal`/`PurchaseVoidReversal`-referenced group of rows for the same `sale_id`/`purchase_id`, which would mean the Void Idempotency guarantee (§0.1, §6.7) was somehow bypassed.
 
-Any finding from either scan is logged exactly like a balance/stock mismatch (§6.8) — surfaced to an Admin, never silently corrected.
+Any finding from any of these three scans is logged exactly like a balance/stock mismatch (§6.8) — surfaced to an Admin, never silently corrected.
+
+### 6.10 Cash Flow Calculation (single shared definition)
+
+Computed by one shared class/service (e.g. `CashFlowCalculator`, used — not reimplemented — by `DashboardService`, the Cash Flow report, and any reconciliation-adjacent reporting, per DRY and §0.1's Cash Flow Classification decision) over a given date range:
+
+| Figure | Formula |
+|---|---|
+| **Gross Sales** | `SUM(amount) FROM account_transactions WHERE reference_type = 'Sale' AND type = 'in'` |
+| **Sales Void Reversals** | `SUM(amount) FROM account_transactions WHERE reference_type = 'SaleVoidReversal' AND type = 'out'` |
+| **Net Sales Income** | `Gross Sales − Sales Void Reversals` |
+| **Gross Purchases** | `SUM(amount) FROM account_transactions WHERE reference_type = 'Purchase' AND type = 'out'` |
+| **Purchase Void Reversals** | `SUM(amount) FROM account_transactions WHERE reference_type = 'PurchaseVoidReversal' AND type = 'in'` |
+| **Net Purchase Expense** | `Gross Purchases − Purchase Void Reversals` |
+| **Net Operating Cash Flow** | `Net Sales Income − Net Purchase Expense` |
+
+`AccountOpeningBalance` and `AccountTransfer` rows are never included in any of the figures above — they are reported separately, under "Starting Balances" and "Internal Transfers" respectively (§0.1).
+
+**Worked example**, for a single day with these ledger rows: three sales of 100, 150, and 200 (the 150 one later voided); two purchases of 80 and 120 (neither voided); one internal transfer of 50 from Cash to Bank; one account opened that day with a 500 opening balance.
+
+| Figure | Calculation | Result |
+|---|---|---|
+| Gross Sales | 100 + 150 + 200 | 450 |
+| Sales Void Reversals | 150 (the voided sale) | 150 |
+| **Net Sales Income** | 450 − 150 | **300** |
+| Gross Purchases | 80 + 120 | 200 |
+| Purchase Void Reversals | none | 0 |
+| **Net Purchase Expense** | 200 − 0 | **200** |
+| **Net Operating Cash Flow** | 300 − 200 | **100** |
+| Internal Transfers (shown separately, not part of the above) | 50 | 50 |
+| Starting Balances (shown separately, not part of the above) | 500 | 500 |
+
+Dashboard and the Cash Flow report both display `Net Operating Cash Flow` (and its Gross/Void/Net components) identically, computed by the same `CashFlowCalculator` call — never two independently-written queries that could silently drift apart.
 
 ---
 
@@ -762,14 +842,16 @@ Any finding from either scan is logged exactly like a balance/stock mismatch (§
 | **Opening Balance** | Creating an account with `opening_balance > 0` produces exactly one `AccountOpeningBalance` ledger row and `balance` matches it; a negative `opening_balance` is rejected by validation | `it_creates_opening_balance_transaction_on_account_creation()`, `it_rejects_negative_opening_balance()` |
 | **Stock Adjustment** | Reason required; `stock_adjustments` and its paired `stock_movements` row are created in the same transaction and always agree; negative-stock guard respected | `it_keeps_adjustment_and_movement_in_sync()` |
 | **Sale** | Stock decrement, balance increment, invoice number uniqueness, insufficient-stock rejection (full transaction rollback, not partial), `paid_amount != total_amount` rejected | |
-| **Purchase** | Stock increment, balance decrement, supplier history updates, `paid_amount != total_amount` rejected | |
+| **Purchase** | Stock increment, balance decrement, supplier history updates, `paid_amount != total_amount` rejected; **a purchase that would drive its account negative is rejected in full (stock changes rolled back too) when `allow_negative_account_balance` is false, and allowed through when it is true** | `it_rejects_purchase_when_it_would_make_account_balance_negative()`, `it_allows_negative_balance_purchase_when_setting_enabled()` |
 | **Sale Void** | Reversing stock_movements/account_transactions created correctly; original rows untouched; cannot void an already-void sale; unauthorized role rejected; **refund falls back to an alternate `refund_account_id` when the original account's balance is insufficient; blocked with no money invented when no account has sufficient balance and `allow_negative_account_balance` is false** | `it_reverses_stock_and_balance_without_editing_original_rows()`, `it_uses_alternate_refund_account_when_original_is_insufficient()`, `it_blocks_void_when_no_account_has_sufficient_balance()` |
 | **Purchase Void** | Same as Sale Void, plus: void blocked when reversing would drive stock negative and `allow_negative_stock` is false; confirms the money-side reversal never needs (or offers) an alternate account, since crediting money back can never go negative | `it_blocks_void_when_stock_already_consumed()` |
 | **Void Idempotency** | Two concurrent/duplicate void requests for the same sale/purchase — exactly one succeeds, the other is rejected as "already voided," and only one set of reversal ledger rows exists afterward; the atomic `WHERE status = 'completed'` conditional update is verified to affect zero rows on the loser | `it_rejects_duplicate_void_request_without_double_reversal()` |
-| **Account Transfer** | Two linked ledger rows created, net zero across the system, insufficient-balance rejected, deadlock-safe lock ordering verified under concurrency; `source_transaction_id`/`destination_transaction_id` correctly identify each leg; a duplicate submission with the same `idempotency_key` is rejected and processes the transfer only once | `it_transfers_without_creating_or_destroying_money()`, `it_rejects_duplicate_transfer_with_same_idempotency_key()` |
-| **Polymorphic Reference Integrity** | Reconciliation detects an artificially-introduced orphaned `reference_id` and a duplicated void-reversal reference set, logging both without silently correcting them | `it_detects_orphaned_ledger_reference()`, `it_detects_duplicate_void_reversal_reference_set()` |
+| **Account Transfer** | Two linked ledger rows created, each carrying the correct `transfer_leg`, net zero across the system; insufficient-balance rejected; deadlock-safe lock ordering verified under concurrency; `account_transfers` row is never updated after its single insert | `it_transfers_without_creating_or_destroying_money()`, `it_never_updates_account_transfers_after_creation()` |
+| **Account Transfer Idempotency** | Same `idempotency_key` + same payload → returns the original result, no new rows written; same `idempotency_key` + different payload → rejected with a conflict error; two concurrent requests with the same key → exactly one `account_transfers` row and one pair of `account_transactions` rows exist afterward | `it_replays_duplicate_transfer_with_matching_fingerprint()`, `it_rejects_transfer_with_reused_key_and_different_payload()`, `it_creates_exactly_one_transfer_under_concurrent_duplicate_submission()` |
+| **Historical Transaction Immutability** | After a sale/purchase is voided, every column except `status`/`voided_at`/`voided_by`/`void_reason`/`refund_account_id` is byte-for-byte unchanged from before the void; `sale_items`/`purchase_items` rows are completely unchanged by a void | `it_leaves_all_non_void_columns_unchanged_after_voiding()` |
+| **Polymorphic Reference Integrity** | Reconciliation detects an artificially-introduced orphaned `reference_id`, an unknown/unmapped `reference_type`, and a duplicated void-reversal reference set, logging all three without silently correcting them | `it_detects_orphaned_ledger_reference()`, `it_detects_unknown_reference_type()`, `it_detects_duplicate_void_reversal_reference_set()` |
 | **Product Unit Immutability** | A product with existing stock history (including just its own opening stock) rejects a `unit` change in `UpdateProductRequest`; a product with no history yet may still change it | `it_locks_product_unit_after_first_stock_movement()` |
-| **Cash Flow Classification** | A dataset containing a sale, a purchase, an account transfer, and an opening balance produces income/expense totals that include only the sale and purchase (net of any void reversal) and explicitly exclude the transfer and the opening balance | `it_excludes_transfers_and_opening_balances_from_income_expense_totals()` |
+| **Cash Flow Calculation** | The §6.10 worked example (3 sales, 1 voided; 2 purchases; 1 transfer; 1 opening balance) reproduces exactly: Net Sales Income 300, Net Purchase Expense 200, Net Operating Cash Flow 100, with the transfer and opening balance excluded; Dashboard and the Cash Flow report return identical figures for the same period (same `CashFlowCalculator` call) | `it_matches_the_documented_cash_flow_worked_example()`, `it_returns_identical_cash_flow_figures_from_dashboard_and_report()` |
 | **Concurrent Sales** | Two simultaneous sales of the last unit — exactly one succeeds, the other is correctly rejected, no deadlock under the fixed lock order, `DB::transaction` retry recovers from a transient deadlock | |
 | **Concurrent Purchases** | Simultaneous purchases on the same product correctly serialize via row locking without lost updates | |
 | **Stock & Account Reconciliation** | `stock:reconcile` / `accounts:reconcile` detect an artificially introduced mismatch and log it; report no mismatch on a correctly-processed dataset | |
@@ -787,7 +869,9 @@ HTTP Layer (Controllers — return Blade views for page loads,
              JSON responses for AJAX endpoints consumed by page-specific JS)
         ↓ depends on (interfaces)
 Service Layer (SaleService, PurchaseService, StockAdjustmentService,
-                AccountService, AccountTransferService, DashboardService)
+                AccountService, AccountTransferService, DashboardService,
+                CashFlowCalculator — shared by DashboardService and the
+                Cash Flow report, §6.10)
         ↓ depends on (interfaces)
 Repository Layer (ProductRepository, AccountRepository,
                    StockMovementRepository, AccountTransactionRepository,
@@ -885,8 +969,8 @@ Each phase below specifies: **1. Objective, 2. Features, 3. Database tables/migr
 5. **Blade pages**: `accounts/index.blade.php`, `accounts/create.blade.php`, `accounts/edit.blade.php`, `accounts/cash-flow.blade.php`, `accounts/transfer.blade.php`.
 6. **JS modules**: `resources/js/account-transfer.js`; optional AJAX-filtered cash flow view.
 7. **Dependencies**: Phase 1.
-8. **Validation**: `StoreAccountRequest` (**opening balance ≥ 0 — negative values rejected, §0.1**), `AccountTransferRequest` (`from != to`, `amount > 0`, sufficient balance, **`idempotency_key` required and unique**).
-9. **Testing**: unit (opening-balance ledger row created correctly, negative opening balance rejected; balance math never drifts from ledger sum — §9), feature (filters, transfer form), concurrency test (simultaneous transfers in opposite directions never deadlock; duplicate-submission with the same `idempotency_key` processes only once, §6.3).
+8. **Validation**: `StoreAccountRequest` (**opening balance ≥ 0 — negative values rejected, §0.1**), `AccountTransferRequest` (`from != to`, `amount > 0`, sufficient balance, **`idempotency_key` required**; the server computes `request_fingerprint` itself from the validated payload — never trusts a client-supplied fingerprint).
+9. **Testing**: unit (opening-balance ledger row created correctly, negative opening balance rejected; balance math never drifts from ledger sum — §9), feature (filters, transfer form), concurrency test (simultaneous transfers in opposite directions never deadlock; duplicate-submission with the same `idempotency_key` and payload replays safely; same key with a different payload is rejected as a conflict; concurrent identical duplicates still produce exactly one transfer, §6.3).
 10. **Completion criteria**: working account/ledger module, fully independently usable and reconciliation-clean before Sales exist.
 
 ### Phase 4 — Stock Management & Stock Adjustment
@@ -921,8 +1005,8 @@ Each phase below specifies: **1. Objective, 2. Features, 3. Database tables/migr
 5. **Blade pages**: `purchases/create.blade.php` (supplier select, multi-product add, account select), `purchases/index.blade.php`, `purchases/show.blade.php` (invoice view + void action).
 6. **JS modules**: `resources/js/purchase-form.js` (add/remove line rows, running totals for display only).
 7. **Dependencies**: Phases 2, 3, 4, 5.
-8. **Validation**: `CompletePurchaseRequest` (`paid_amount == total_amount`, lines ≥ 1, quantities > 0), `VoidPurchaseRequest` (`void_reason` required; the status transition is the atomic compare-and-swap described in §6.7, so a duplicate void request is rejected without extra client-side input).
-9. **Testing**: integration (stock increment + balance decrement atomicity, §9), feature (full purchase flow + void flow), concurrency test (simultaneous purchases on the same product, deterministic lock order; duplicate/racing void requests on the same purchase, §9), void-blocked-by-insufficient-stock test.
+8. **Validation**: `CompletePurchaseRequest` (`paid_amount == total_amount`, lines ≥ 1, quantities > 0; the account balance floor from §0.1/§6.5 is enforced in the Service, not the Form Request, since it needs a row lock), `VoidPurchaseRequest` (`void_reason` required; the status transition is the atomic compare-and-swap described in §6.7, so a duplicate void request is rejected without extra client-side input).
+9. **Testing**: integration (stock increment + balance decrement atomicity; a purchase that would drive the account negative is rejected in full — including its staged stock changes — when `allow_negative_account_balance` is false, and allowed through when true, §9), feature (full purchase flow + void flow), concurrency test (simultaneous purchases on the same product, deterministic lock order; duplicate/racing void requests on the same purchase, §9), void-blocked-by-insufficient-stock test.
 10. **Completion criteria**: working purchase module with PDF invoice and a working, safely-guarded void.
 
 ### Phase 7 — POS Sales (incl. Sale Void)
@@ -941,7 +1025,7 @@ Each phase below specifies: **1. Objective, 2. Features, 3. Database tables/migr
 1. **Objective**: Business overview, built last since it aggregates all prior modules.
 2. **Features**: §2.8 in full.
 3. **Database**: none new (read-only aggregation).
-4. **Backend classes**: `DashboardService` (cached aggregate queries), scheduled `accounts:reconcile` / `stock:reconcile` Artisan commands (§6.8).
+4. **Backend classes**: `DashboardService` (cached aggregate queries), `CashFlowCalculator` (§6.10 — the single shared income/expense calculation `DashboardService` and the Cash Flow report both call), scheduled `accounts:reconcile` / `stock:reconcile` Artisan commands (§6.8, extended per §6.9 with the reference-registry scan).
 5. **Blade pages**: `dashboard/index.blade.php` (stat tiles, recent sales/purchases tables rendered server-side on load).
 6. **JS modules**: `resources/js/dashboard.js` (fetches trend data via `fetch()`, renders with native `<canvas>`).
 7. **Dependencies**: Phases 2–7 (needs real data from every module, including void/transfer history for accurate totals).
@@ -988,9 +1072,12 @@ This order exists specifically so that:
 | Voiding a purchase after its stock has already been consumed by later sales/adjustments | Reversing it would drive `current_stock` negative, corrupting inventory | Void is blocked with a clear error unless `settings.allow_negative_stock` is enabled; the user is directed to resolve via Stock Adjustment first (§6.7) |
 | Voiding a sale after its proceeds have already been spent (via a later purchase or transfer) | Reversing it could silently drive an account negative — money that no longer exists would be "removed" again | The void defaults to the original account, falls back to an explicit Admin/Manager-chosen `refund_account_id` with sufficient balance, and is blocked outright (no money invented) if none exists and `settings.allow_negative_account_balance` is false (§0.1, §6.7) |
 | Duplicate/racing void requests (double-click, retried network request, or two admins voiding the same sale at once) | Could create two sets of reversal ledger rows, double-reversing stock and money | The sale/purchase row is locked and its status transition is written as an atomic `UPDATE ... WHERE status = 'completed'`; any request that doesn't affect a row is rejected as "already voided" before writing any ledger rows (§0.1, §6.7) |
-| Duplicate/retried account transfer submission | Could move the same money twice, corrupting both account balances | A client-generated `idempotency_key`, unique at the database level on `account_transfers`, makes a repeat submission a no-op rather than a second transfer (§0.1, §3.2.8, §6.3) |
-| Ambiguity about which `account_transactions` row is the "source" vs. "destination" leg of a transfer | A report or correction script could attribute the wrong leg to the wrong account | `account_transfers.source_transaction_id`/`destination_transaction_id` make this an explicit column lookup, never a derived guess (§0.1, §3.2.8) |
-| A polymorphic `reference_type`/`reference_id` pointing nowhere, or a reversal somehow producing more than one reference set for the same sale/purchase | Silent data corruption with no way to detect it | References are only ever written from a row the Service already holds/locked in the same transaction (never a client-supplied ID); reconciliation (§6.8/§6.9) additionally scans for orphaned or duplicated references and logs any finding | 
+| Duplicate/retried account transfer submission | Could move the same money twice, corrupting both account balances | A client-generated `idempotency_key`, unique at the database level on `account_transfers`, makes a repeat submission with the same payload a safe no-op rather than a second transfer; the losing side of a genuine race catches the unique-constraint violation and replays the same result (§0.1, §3.2.8, §6.3) |
+| The same `idempotency_key` reused for a *different* transfer payload (a client bug, or a key accidentally shared across two different transfer forms) | Could silently process the wrong transfer under a key the client believes refers to the original one | The server compares a `request_fingerprint` hash of the canonical payload against the key; a mismatch is rejected outright as a conflict, never silently processed as either the old or the new request (§0.1, §3.2.8, §6.3) |
+| Ambiguity about which `account_transactions` row is the "source" vs. "destination" leg of a transfer | A report or correction script could attribute the wrong leg to the wrong account | Each row carries its own `transfer_leg` column, set at the moment that row is created — an explicit column lookup, never a derived guess, and never a back-fill onto the parent `account_transfers` row (§0.1, §3.2.7) |
+| An earlier draft's Account Transfer workflow inserted `account_transfers` first and then updated it with the two transaction IDs it produced (the specific design flaw this revision corrects) | Directly contradicted the append-only rule for that table — a ledger-adjacent row that was supposed to be immutable was in fact written twice | Redesigned so `account_transfers` is written once, fully populated, and never updated again; the leg identifier moved to the child `account_transactions` rows instead, set at their own creation time (§0.1, §3.2.8, §6.3) |
+| A purchase payment that would drive its account negative, with no guard (the specific design flaw this revision corrects) | Silent, unbounded negative account balances with no defined policy | `PurchaseService::completePurchase()` now locks and rechecks the account balance before debiting it, inside the same transaction as the stock changes, and rejects the whole purchase (stock included) when `allow_negative_account_balance` is false (§0.1, §6.5) |
+| A polymorphic `reference_type`/`reference_id` pointing nowhere, an unrecognized `reference_type` value, or a reversal somehow producing more than one reference set for the same sale/purchase | Silent data corruption with no way to detect it | `reference_type` is only ever written from the centralized registry in §6.9.1 (never a free-form string), and `reference_id` only from a row the Service already holds/locked in the same transaction; reconciliation (§6.8/§6.9.2) additionally scans for unknown types, orphaned references, and duplicated reference sets, logging any finding |
 | Changing a product's unit (e.g. "pcs" → "kg") after it already has stock/sale/purchase history | Every historical quantity on that product becomes silently misleading — a "5" recorded under the old unit now looks like "5" of the new one | `unit` is locked by validation as soon as the product has any stock movement or transaction line; a real conversion feature is documented as a future extension, not built (§0.1, §2.1) |
 | Counting an internal account transfer, or an account's opening balance, as business income/expense in the Cash Flow report or Dashboard | Overstated or misleading revenue/expense figures | Income/expense totals are computed only from `Sale`/`SaleVoidReversal` and `Purchase`/`PurchaseVoidReversal` references; `AccountTransfer` and `AccountOpeningBalance` rows are shown separately and never added into those totals (§0.1, §2.3, §2.8) |
 | Barcode collisions on auto-generation | Duplicate product identification | Unique DB constraint on `barcode` + retry-on-collision generation logic in `ProductService` |
