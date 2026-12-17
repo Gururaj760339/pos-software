@@ -43,11 +43,6 @@ class Phase0FoundationTest extends TestCase
         $this->get('/login')->assertStatus(200)->assertSee('Log in');
     }
 
-    public function test_register_page_renders(): void
-    {
-        $this->get('/register')->assertStatus(200)->assertSee('Register');
-    }
-
     public function test_forgot_password_page_renders(): void
     {
         $this->get('/forgot-password')->assertStatus(200);
@@ -58,18 +53,22 @@ class Phase0FoundationTest extends TestCase
         $this->get('/dashboard')->assertRedirect('/login');
     }
 
-    public function test_user_can_register_then_see_dashboard(): void
+    /**
+     * Public self-registration is intentionally disabled (Phase 1 security
+     * correction) — this is an internal business app, staff accounts are
+     * created only by an Admin via User Management.
+     */
+    public function test_public_registration_route_does_not_exist(): void
     {
-        $response = $this->post('/register', [
+        $this->get('/register')->assertStatus(404);
+        $this->post('/register', [
             'name' => 'Test User',
             'email' => 'test@example.com',
             'password' => 'password123',
             'password_confirmation' => 'password123',
-        ]);
+        ])->assertStatus(404);
 
-        $response->assertRedirect('/dashboard');
-        $this->assertAuthenticated();
-        $this->assertDatabaseHas('users', ['email' => 'test@example.com']);
+        $this->assertDatabaseMissing('users', ['email' => 'test@example.com']);
     }
 
     public function test_user_can_login_and_logout(): void

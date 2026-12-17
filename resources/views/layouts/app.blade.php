@@ -30,7 +30,6 @@
                             </form>
                         @else
                             <a href="{{ route('login') }}">Log in</a>
-                            <a href="{{ route('register') }}">Register</a>
                         @endauth
                     </nav>
                 </div>

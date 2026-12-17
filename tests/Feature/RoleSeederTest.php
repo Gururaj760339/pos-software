@@ -2,8 +2,10 @@
 
 namespace Tests\Feature;
 
+use App\Models\User;
 use Database\Seeders\RoleSeeder;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\Hash;
 use Spatie\Permission\Models\Permission;
 use Spatie\Permission\Models\Role;
 use Tests\TestCase;
@@ -67,5 +69,51 @@ class RoleSeederTest extends TestCase
         $this->seed(RoleSeeder::class);
 
         $this->assertDatabaseHas('users', ['email' => 'admin@pos-software.test', 'is_active' => true]);
+
+        $admin = User::where('email', 'admin@pos-software.test')->first();
+        $this->assertTrue($admin->hasRole('admin'));
+    }
+
+    public function test_bootstrap_admin_password_is_not_a_hardcoded_literal(): void
+    {
+        $this->seed(RoleSeeder::class);
+
+        $admin = User::where('email', 'admin@pos-software.test')->first();
+
+        $this->assertFalse(Hash::check('password', $admin->password));
+        $this->assertFalse(Hash::check('admin', $admin->password));
+        $this->assertFalse(Hash::check('secret', $admin->password));
+    }
+
+    public function test_rerunning_seeder_does_not_reset_existing_admin_password(): void
+    {
+        $this->seed(RoleSeeder::class);
+
+        $admin = User::where('email', 'admin@pos-software.test')->first();
+        $originalHash = $admin->password;
+
+        // Simulate an operator manually changing the generated password.
+        $admin->forceFill(['password' => Hash::make('a-real-chosen-password')])->save();
+
+        $this->seed(RoleSeeder::class);
+        $this->seed(RoleSeeder::class);
+
+        $admin->refresh();
+        $this->assertNotSame($originalHash, $admin->password);
+        $this->assertTrue(Hash::check('a-real-chosen-password', $admin->password));
+        $this->assertDatabaseCount('users', 1);
+    }
+
+    public function test_seeder_never_creates_a_second_admin_if_one_already_exists_under_another_email(): void
+    {
+        $this->seed(RoleSeeder::class);
+
+        $firstAdmin = User::where('email', 'admin@pos-software.test')->first();
+        $firstAdmin->update(['email' => 'owner@example.com']);
+
+        $this->seed(RoleSeeder::class);
+
+        $this->assertSame(1, User::role('admin')->withTrashed()->count());
+        $this->assertDatabaseMissing('users', ['email' => 'admin@pos-software.test']);
     }
 }

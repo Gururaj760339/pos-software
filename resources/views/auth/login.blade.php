@@ -42,7 +42,7 @@
                 <a href="{{ route('password.request') }}">Forgot your password?</a>
             </p>
             <p class="text-muted">
-                No account? <a href="{{ route('register') }}">Register</a>
+                Need an account? Ask an administrator to create one for you.
             </p>
         </div>
     </div>
