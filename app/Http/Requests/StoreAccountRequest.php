@@ -3,6 +3,7 @@
 namespace App\Http\Requests;
 
 use App\Models\Account;
+use App\Rules\MonetaryAmount;
 use Illuminate\Foundation\Http\FormRequest;
 
 class StoreAccountRequest extends FormRequest
@@ -20,7 +21,7 @@ class StoreAccountRequest extends FormRequest
             'account_number' => ['nullable', 'string', 'max:100'],
             // Negative opening balances are rejected — MVP does not support
             // an account starting in debt (§0.1).
-            'opening_balance' => ['nullable', 'numeric', 'min:0'],
+            'opening_balance' => ['nullable', new MonetaryAmount()],
         ];
     }
 }

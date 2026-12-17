@@ -5,9 +5,11 @@ namespace App\Services;
 use App\Models\Account;
 use App\Models\AccountTransaction;
 use App\Models\AccountTransfer;
+use App\Support\Money;
 use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
+use InvalidArgumentException;
 
 /**
  * Account Transfer workflow (POS_DEVELOPMENT_PLAN.md §6.3). `account_transfers`
@@ -26,7 +28,10 @@ class AccountTransferService
      */
     public function transfer(array $data): AccountTransfer
     {
-        $fingerprint = $this->computeFingerprint($data);
+        // Normalized once, so the fingerprint and the ledger rows are built
+        // from the exact same two-decimal string.
+        $amount = $this->normalizedAmount($data['amount'] ?? null);
+        $fingerprint = $this->computeFingerprint($data, $amount);
 
         $existing = AccountTransfer::where('idempotency_key', $data['idempotency_key'])->first();
 
@@ -35,8 +40,8 @@ class AccountTransferService
         }
 
         try {
-            return DB::transaction(function () use ($data, $fingerprint) {
-                return $this->performTransfer($data, $fingerprint);
+            return DB::transaction(function () use ($data, $amount, $fingerprint) {
+                return $this->performTransfer($data, $amount, $fingerprint);
             }, 3);
         } catch (UniqueConstraintViolationException $e) {
             if (! str_contains((string) $e->index, 'idempotency_key')) {
@@ -70,11 +75,10 @@ class AccountTransferService
         return $existing;
     }
 
-    private function performTransfer(array $data, string $fingerprint): AccountTransfer
+    private function performTransfer(array $data, string $amount, string $fingerprint): AccountTransfer
     {
         $fromId = (int) $data['from_account_id'];
         $toId = (int) $data['to_account_id'];
-        $amount = number_format((float) $data['amount'], 2, '.', '');
         $description = $this->normalizedDescription($data['description'] ?? null);
 
         // Lock both account rows in ascending id order, regardless of which
@@ -103,7 +107,7 @@ class AccountTransferService
 
         // A transfer never overdraws its source, regardless of
         // settings.allow_negative_account_balance (§0.1).
-        if (bccomp((string) $from->balance, $amount, 2) < 0) {
+        if (bccomp((string) $from->balance, $amount, Money::SCALE) < 0) {
             throw ValidationException::withMessages([
                 'amount' => ['Insufficient balance in the source account.'],
             ]);
@@ -120,7 +124,7 @@ class AccountTransferService
             'transfer_date' => now()->toDateString(),
         ]);
 
-        $fromNewBalance = bcsub((string) $from->balance, $amount, 2);
+        $fromNewBalance = bcsub((string) $from->balance, $amount, Money::SCALE);
 
         AccountTransaction::create([
             'account_id' => $fromId,
@@ -139,7 +143,7 @@ class AccountTransferService
         $from->balance = $fromNewBalance;
         $from->save();
 
-        $toNewBalance = bcadd((string) $to->balance, $amount, 2);
+        $toNewBalance = bcadd((string) $to->balance, $amount, Money::SCALE);
 
         AccountTransaction::create([
             'account_id' => $toId,
@@ -170,16 +174,39 @@ class AccountTransferService
      * deliberately excluded — a retried submission of the same payload by
      * the same user a moment later is still "the same request".
      */
-    private function computeFingerprint(array $data): string
+    private function computeFingerprint(array $data, string $normalizedAmount): string
     {
         $canonical = [
             'from_account_id' => (int) $data['from_account_id'],
             'to_account_id' => (int) $data['to_account_id'],
-            'amount' => number_format((float) $data['amount'], 2, '.', ''),
+            'amount' => $normalizedAmount,
             'description' => $this->normalizedDescription($data['description'] ?? null),
         ];
 
         return hash('sha256', json_encode($canonical));
+    }
+
+    /**
+     * Rejects (never rounds) anything that is not a positive amount with at
+     * most two decimal places, e.g. "1.005" or "10.999".
+     */
+    private function normalizedAmount(mixed $value): string
+    {
+        try {
+            $amount = Money::normalize($value);
+        } catch (InvalidArgumentException) {
+            throw ValidationException::withMessages([
+                'amount' => ['The amount must be a positive amount with at most two decimal places.'],
+            ]);
+        }
+
+        if (bccomp($amount, '0', Money::SCALE) <= 0) {
+            throw ValidationException::withMessages([
+                'amount' => ['The amount must be at least 0.01.'],
+            ]);
+        }
+
+        return $amount;
     }
 
     private function normalizedDescription(?string $description): ?string

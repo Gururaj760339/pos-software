@@ -43,7 +43,7 @@ class AccountTransferTest extends TestCase
         return $user;
     }
 
-    private function accountWithBalance(float $amount): Account
+    private function accountWithBalance(int|string $amount): Account
     {
         /** @var AccountService $service */
         $service = $this->app->make(AccountService::class);

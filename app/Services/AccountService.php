@@ -4,7 +4,10 @@ namespace App\Services;
 
 use App\Models\Account;
 use App\Models\AccountTransaction;
+use App\Support\Money;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Validation\ValidationException;
+use InvalidArgumentException;
 
 /**
  * Business logic for accounts, including the opening-balance ledger
@@ -17,9 +20,9 @@ class AccountService
 {
     public function create(array $data): Account
     {
-        return DB::transaction(function () use ($data) {
-            $openingBalance = (float) ($data['opening_balance'] ?? 0);
+        $openingBalance = $this->normalizedOpeningBalance($data['opening_balance'] ?? '0');
 
+        return DB::transaction(function () use ($data, $openingBalance) {
             $account = Account::create([
                 'name' => $data['name'],
                 'type' => $data['type'],
@@ -29,7 +32,7 @@ class AccountService
                 'is_active' => true,
             ]);
 
-            if ($openingBalance > 0) {
+            if (bccomp($openingBalance, '0', Money::SCALE) > 0) {
                 AccountTransaction::create([
                     'account_id' => $account->id,
                     'type' => 'in',
@@ -50,6 +53,17 @@ class AccountService
 
             return $account->fresh();
         });
+    }
+
+    private function normalizedOpeningBalance(mixed $value): string
+    {
+        try {
+            return Money::normalize($value);
+        } catch (InvalidArgumentException) {
+            throw ValidationException::withMessages([
+                'opening_balance' => ['The opening balance must be a non-negative amount with at most two decimal places.'],
+            ]);
+        }
     }
 
     /**
