@@ -1,0 +1,95 @@
+/* components.css — buttons, cards, forms, alerts (plain CSS, no utility framework) */
+
+.card {
+    background: #fff;
+    border: 1px solid #e3e3e0;
+    border-radius: 0.5rem;
+    padding: 1.5rem;
+}
+
+.btn {
+    display: inline-block;
+    padding: 0.5rem 1rem;
+    border: 1px solid #1b1b18;
+    border-radius: 0.25rem;
+    background: #1b1b18;
+    color: #fff;
+    cursor: pointer;
+    text-align: center;
+    font-size: 0.9375rem;
+}
+
+.btn:hover {
+    background: #333;
+    text-decoration: none;
+}
+
+.btn--secondary {
+    background: transparent;
+    color: #1b1b18;
+}
+
+.btn--secondary:hover {
+    background: #f4f4f2;
+}
+
+.btn--block {
+    display: block;
+    width: 100%;
+}
+
+.form-group {
+    margin-bottom: 1rem;
+}
+
+.form-label {
+    display: block;
+    margin-bottom: 0.25rem;
+    font-weight: 500;
+    font-size: 0.875rem;
+}
+
+.form-input {
+    display: block;
+    width: 100%;
+    padding: 0.5rem 0.75rem;
+    border: 1px solid #c9c9c4;
+    border-radius: 0.25rem;
+    background: #fff;
+}
+
+.form-input:focus {
+    outline: 2px solid #2563eb;
+    outline-offset: 1px;
+    border-color: #2563eb;
+}
+
+.form-error {
+    margin-top: 0.25rem;
+    color: #b91c1c;
+    font-size: 0.8125rem;
+}
+
+.alert {
+    padding: 0.75rem 1rem;
+    border-radius: 0.25rem;
+    margin-bottom: 1rem;
+    font-size: 0.9375rem;
+}
+
+.alert--success {
+    background: #ecfdf5;
+    border: 1px solid #a7f3d0;
+    color: #065f46;
+}
+
+.alert--error {
+    background: #fef2f2;
+    border: 1px solid #fecaca;
+    color: #991b1b;
+}
+
+.text-muted {
+    color: #706f6c;
+    font-size: 0.875rem;
+}

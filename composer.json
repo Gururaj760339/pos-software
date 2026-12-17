@@ -7,8 +7,12 @@
     "license": "MIT",
     "require": {
         "php": "^8.3",
+        "barryvdh/laravel-dompdf": "^3.1",
         "laravel/framework": "^13.0",
-        "laravel/tinker": "^3.0"
+        "laravel/tinker": "^3.0",
+        "picqer/php-barcode-generator": "^3.4",
+        "spatie/laravel-activitylog": "^4.12",
+        "spatie/laravel-permission": "^8.6"
     },
     "require-dev": {
         "fakerphp/faker": "^1.23",
