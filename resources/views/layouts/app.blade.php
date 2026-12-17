@@ -23,6 +23,12 @@
                             @can('manage-roles')
                                 <a href="{{ route('roles.index') }}">Roles</a>
                             @endcan
+                            @can('viewAny', App\Models\Product::class)
+                                <a href="{{ route('products.index') }}">Products</a>
+                            @endcan
+                            @can('viewAny', App\Models\Category::class)
+                                <a href="{{ route('categories.index') }}">Categories</a>
+                            @endcan
                             <span class="text-muted">{{ auth()->user()->name }}</span>
                             <form method="POST" action="{{ route('logout') }}" style="display:inline">
                                 @csrf
@@ -39,5 +45,7 @@
                 @yield('content')
             </main>
         </div>
+
+        @yield('scripts')
     </body>
 </html>

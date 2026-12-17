@@ -14,12 +14,12 @@ class RoleSeederTest extends TestCase
 {
     use RefreshDatabase;
 
-    public function test_it_seeds_exactly_three_roles_and_three_permissions(): void
+    public function test_it_seeds_exactly_three_roles_and_six_permissions(): void
     {
         $this->seed(RoleSeeder::class);
 
         $this->assertSame(3, Role::count());
-        $this->assertSame(3, Permission::count());
+        $this->assertSame(6, Permission::count());
     }
 
     public function test_it_is_idempotent_when_run_multiple_times(): void
@@ -29,7 +29,7 @@ class RoleSeederTest extends TestCase
         $this->seed(RoleSeeder::class);
 
         $this->assertSame(3, Role::count());
-        $this->assertSame(3, Permission::count());
+        $this->assertSame(6, Permission::count());
         $this->assertDatabaseCount('users', 1);
     }
 

@@ -10,6 +10,7 @@ export default defineConfig({
                 'resources/css/components.css',
                 'resources/js/csrf.js',
                 'resources/js/app.js',
+                'resources/js/product-form.js',
             ],
             refresh: true,
         }),
