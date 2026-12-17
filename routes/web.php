@@ -1,5 +1,7 @@
 <?php
 
+use App\Http\Controllers\AccountController;
+use App\Http\Controllers\AccountTransferController;
 use App\Http\Controllers\Auth\LoginController;
 use App\Http\Controllers\Auth\PasswordResetController;
 use App\Http\Controllers\CategoryController;
@@ -62,4 +64,17 @@ Route::middleware('auth')->group(function () {
         ->withTrashed();
     Route::get('/products/{product}/barcode-label', [ProductController::class, 'barcodeLabel'])->name('products.barcode-label');
     Route::get('/products/barcode-labels/batch', [ProductController::class, 'barcodeLabelsBatch'])->name('products.barcode-labels.batch');
+
+    Route::get('/accounts', [AccountController::class, 'index'])->name('accounts.index');
+    Route::get('/accounts/create', [AccountController::class, 'create'])->name('accounts.create');
+    Route::post('/accounts', [AccountController::class, 'store'])->name('accounts.store');
+    Route::get('/accounts/cash-flow', [AccountController::class, 'cashFlow'])->name('accounts.cash-flow');
+    Route::get('/accounts/transfer', [AccountTransferController::class, 'create'])->name('accounts.transfer.create');
+    Route::post('/accounts/transfer', [AccountTransferController::class, 'store'])->name('accounts.transfer.store');
+    Route::get('/accounts/{account}/edit', [AccountController::class, 'edit'])->name('accounts.edit');
+    Route::put('/accounts/{account}', [AccountController::class, 'update'])->name('accounts.update');
+    Route::delete('/accounts/{account}', [AccountController::class, 'destroy'])->name('accounts.destroy');
+    Route::post('/accounts/{account}/reactivate', [AccountController::class, 'reactivate'])
+        ->name('accounts.reactivate')
+        ->withTrashed();
 });

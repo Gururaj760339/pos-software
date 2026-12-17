@@ -29,6 +29,9 @@
                             @can('viewAny', App\Models\Category::class)
                                 <a href="{{ route('categories.index') }}">Categories</a>
                             @endcan
+                            @can('viewAny', App\Models\Account::class)
+                                <a href="{{ route('accounts.index') }}">Accounts</a>
+                            @endcan
                             <span class="text-muted">{{ auth()->user()->name }}</span>
                             <form method="POST" action="{{ route('logout') }}" style="display:inline">
                                 @csrf

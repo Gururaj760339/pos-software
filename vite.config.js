@@ -11,6 +11,7 @@ export default defineConfig({
                 'resources/js/csrf.js',
                 'resources/js/app.js',
                 'resources/js/product-form.js',
+                'resources/js/account-transfer.js',
             ],
             refresh: true,
         }),
