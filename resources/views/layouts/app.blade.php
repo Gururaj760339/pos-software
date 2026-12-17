@@ -26,6 +26,9 @@
                             @can('viewAny', App\Models\Product::class)
                                 <a href="{{ route('products.index') }}">Products</a>
                             @endcan
+                            @can('viewAny', App\Models\StockAdjustment::class)
+                                <a href="{{ route('stock.index') }}">Stock</a>
+                            @endcan
                             @can('viewAny', App\Models\Category::class)
                                 <a href="{{ route('categories.index') }}">Categories</a>
                             @endcan

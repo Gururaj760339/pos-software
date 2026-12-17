@@ -12,6 +12,7 @@ export default defineConfig({
                 'resources/js/app.js',
                 'resources/js/product-form.js',
                 'resources/js/account-transfer.js',
+                'resources/js/stock-adjustment.js',
             ],
             refresh: true,
         }),

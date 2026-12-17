@@ -15,8 +15,8 @@ class RoleSeeder extends Seeder
      * Future phases add their own permissions here as their modules are built.
      */
     private const ROLE_PERMISSIONS = [
-        'admin' => ['view-users', 'manage-users', 'manage-roles', 'view-products', 'manage-products', 'manage-categories', 'view-accounts', 'manage-accounts'],
-        'manager' => ['view-users', 'view-products', 'manage-products', 'view-accounts', 'manage-accounts'],
+        'admin' => ['view-users', 'manage-users', 'manage-roles', 'view-products', 'manage-products', 'manage-categories', 'view-accounts', 'manage-accounts', 'view-stock', 'manage-stock'],
+        'manager' => ['view-users', 'view-products', 'manage-products', 'view-accounts', 'manage-accounts', 'view-stock', 'manage-stock'],
         'cashier' => [],
     ];
 

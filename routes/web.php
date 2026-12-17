@@ -8,6 +8,7 @@ use App\Http\Controllers\CategoryController;
 use App\Http\Controllers\DashboardController;
 use App\Http\Controllers\ProductController;
 use App\Http\Controllers\RoleController;
+use App\Http\Controllers\StockController;
 use App\Http\Controllers\UserManagementController;
 use Illuminate\Support\Facades\Route;
 
@@ -76,5 +77,12 @@ Route::middleware('auth')->group(function () {
     Route::delete('/accounts/{account}', [AccountController::class, 'destroy'])->name('accounts.destroy');
     Route::post('/accounts/{account}/reactivate', [AccountController::class, 'reactivate'])
         ->name('accounts.reactivate')
+        ->withTrashed();
+
+    Route::get('/stock', [StockController::class, 'index'])->name('stock.index');
+    Route::get('/stock/adjust', [StockController::class, 'create'])->name('stock.adjust.create');
+    Route::post('/stock/adjust', [StockController::class, 'store'])->name('stock.adjust.store');
+    Route::get('/stock/{product}/history', [StockController::class, 'history'])
+        ->name('stock.history')
         ->withTrashed();
 });

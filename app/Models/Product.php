@@ -55,6 +55,22 @@ class Product extends Model
         return $this->stockMovements()->exists();
     }
 
+    /**
+     * "out" when stock is at or below zero, "low" when it is positive but at
+     * or below the reorder level, otherwise "ok". StockController's
+     * low/out filters use the same boundaries.
+     */
+    public function stockStatus(): string
+    {
+        $stock = (string) $this->current_stock;
+
+        if (bccomp($stock, '0', 3) <= 0) {
+            return 'out';
+        }
+
+        return bccomp($stock, (string) $this->reorder_level, 3) <= 0 ? 'low' : 'ok';
+    }
+
     public function getActivitylogOptions(): LogOptions
     {
         return LogOptions::defaults()
